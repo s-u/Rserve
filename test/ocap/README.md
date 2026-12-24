@@ -24,3 +24,4 @@ They need unix and python3 (`relay.py`: R cannot connect to local sockets).
 | linger | `oc.resume.linger`, not counting the time R is busy; a client can change it |
 | a client that never calls | does not leave a session behind |
 | forked processes | output of `parallel` children is marked and survives the client |
+| compute process | the same with `Rserve_fork_compute` |

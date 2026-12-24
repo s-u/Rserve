@@ -191,3 +191,41 @@ tests$`forked processes` <- function() {
     check("and so do they", has(l[[length(l)]], "done"))
     finish(sv, k$pid)
 }
+
+tests$`compute process` <- function() {
+    sv <- serve(on_, c('comp <- quote({ e2 <- Rserve:::ocap(ev, "ev2"); e2 })',
+                       'oc.init <- function() Rserve:::ocap(function(code) if (code == "fork")',
+                       '  .Call(Rserve:::Rserve_fork_compute, comp) else ev(code), "ev")'))
+    k <- open_session(sv)
+    m <- value(k, "fork")
+    ctl <- k$cap
+    s <- strings(m$body); k$cap <- regmatches(s, regexpr("@[0-9A-Za-z_.]{28}", s))[1L]
+    check("the compute process has a capability", !is.na(k$cap))
+    cpid <- as.integer(tail(strings(value(k, "as.character(Sys.getpid())")$body), 1L))
+    id <- ask(k, "for (i in 1:8) { cat('line', i, '\\n'); Sys.sleep(0.3) }; readline('go on? ')")
+    get_msg(k)
+    drop(k)
+    Sys.sleep(1)
+    n <- resume(sv, k); t0 <- Sys.time()
+    check("resumed at once although R computes", n$ok)
+    check("the call is pending", n$srv_pending == 1)
+    n$cap <- ctl
+    check("the control process answers", has({ l <- { ask(n, "'control'"); until(n) }; l[[length(l)]] }, "control"))
+    drop(n)
+    Sys.sleep(2.5)
+    n2 <- resume(sv, n)
+    repeat { m <- get_msg(n2); if (is.null(m) || m$cmd >= MSG && m$cmd < MSG + 0x1000) break }
+    check("a question of the compute process waits", has(m, "go on?"))
+    reply(n2, m, "yes")
+    l <- until(n2, id)
+    check("the call completes", has(l[[length(l)]], "yes"))
+    ## the time the compute process is busy does not count
+    n2$cap <- k$cap
+    ask(n2, "Sys.sleep(5)"); Sys.sleep(0.3)
+    drop(n2)
+    n3 <- resume(sv, n2, linger = 2); drop(n3)
+    Sys.sleep(4)
+    check("a busy compute process keeps the session", running(k$pid) && running(cpid))
+    check("then both end", wait_for(function() !running(k$pid) && !running(cpid), 8))
+    finish(sv, k$pid, cpid)
+}

@@ -3214,6 +3214,9 @@ typedef struct compq {
 
 static compq_t *compute_queue;
 
+/* number of calls the compute process has not responded to yet */
+static int compute_calls = 0;
+
 static void compute_terminated(void) {
 	SEXP q = PROTECT(allocVector(VECSXP, 1));
 	/* free the remaining queue */
@@ -3225,6 +3228,7 @@ static void compute_terminated(void) {
 	SET_VECTOR_ELT(q, 0, mkString("compute_terminated"));
 	closesocket(compute_fd);
 	compute_fd = -1;
+	compute_calls = 0;
 	if (oob_allowed) /* this should be really always true */
 		send_oob_sexp(OOB_SEND, q);
 	ulog("compute process connection lost");
@@ -3292,6 +3296,7 @@ SEXP Rserve_fork_compute(SEXP sExp) {
 	}
 	compute_pid = fpid;
 	if (fpid == 0) { /* child = compute process */
+		resume_forget(); /* the control process has the connection */
 		closesocket(self_args->s);
 		struct args *args = self_args = (struct args *) calloc(1, sizeof(struct args));
 		/* create a "fake" server entry for a virtual server that doesn't exist */
@@ -3464,7 +3469,7 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 		if (s != -1)
 			FD_SET(s, &readfds);
 		if (resume_active(&args->s)) {
-			if (s == -1 && resume_expired(0))
+			if (s == -1 && resume_expired(compute_calls > 0))
 				return 0;
 			max_fs = resume_fdset(&readfds, max_fs);
 		}
@@ -3525,6 +3530,25 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 			hi32 = (unsigned int) ptoi(ph.res);
 			plen |= (((size_t) hi32) << 32);
 #endif
+
+			if (!(cmd & CMD_OOB) && compute_calls > 0)
+				compute_calls--;
+
+			if (resume_active(&args->s)) { /* has to be sent (and kept) as a whole */
+				char *body = (char*) malloc(plen + 1);
+				size_t i = 0;
+				while (body && i < plen &&
+					   (rn = recv(compute_fd, body + i, (plen - i > max_sio_chunk) ? max_sio_chunk : (plen - i), 0)) > 0)
+					i += rn;
+				if (body && i == plen)
+					resume_send(&ph, body, plen);
+				else {
+					ulog("ERROR: cannot read message from compute (%ld of %ld bytes)", (long) i, (long) plen);
+					compute_terminated();
+				}
+				free(body);
+				continue;
+			}
 
 			if (!compute_iobuf) {
 				if (!compute_iobuf_len)
@@ -3789,6 +3813,7 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 									sendResp(args, SET_STAT(RESP_ERR, ERR_ctrl_closed));
 									return 1;
 								}
+								compute_calls++;
 								/* we don't respond since subprocess is expected to */
 								/* FIXME: should we respond to acknowledge enqueuing? */
 								continue;
