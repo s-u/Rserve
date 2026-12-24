@@ -8,6 +8,24 @@ NOTE: Rserve 1.8 series has many new features, but it has also removed
       know what it means, just ignore this note.
 
 1.8-20	(under development)
+    o	Sessions in object-capability mode can now outlive their
+	connection. This is off by default, new settings are:
+
+	  oc.resume enable|disable    (default: disable)
+	  oc.resume.linger <seconds>  (default: 3600)
+	  oc.resume.buffer <bytes>    (default: 4194304)
+	  oc.resume.dir <path>        (unix only, default: tempdir())
+
+	If enabled, CMD_OCinit has additional parameters: a secret token
+	and the address (local socket in the above directory on unix,
+	port on the loopback interface on Windows) where a client can
+	send it with the new command CMD_OCresume to continue the
+	session, for example after its connection was lost. The client
+	gets the messages it has missed, up to the size of the buffer.
+	A session that has no client ends after "linger" seconds, not
+	counting the time while R is busy. See src/resume.c for details.
+	Connections using TLS or WebSockets are not supported (yet).
+
     o	qap_encode: fixed the storage size estimate of length-1 raw
 	and logical vectors in QAP encoding which was 4 bytes short.
 
