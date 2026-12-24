@@ -928,6 +928,8 @@ int Rserve_QAP1_send_resp(args_t *arg, int rsp, size_t len, const void *buf) {
 	ph.res = 0;
 #endif
 	ph.msg_id = (int) arg->msg_id;
+	if (resume_forked(&arg->s)) /* not sent by the session itself */
+		ph.msg_id = -1;
 	ulog("QAP1: sending response 0x%08x, length %ld, msg.id 0x%x", ph.cmd, len, ph.msg_id);
 #ifdef RSERV_DEBUG
     printf("OUT.sendRespData\nHEAD ");
@@ -957,6 +959,9 @@ int Rserve_QAP1_send_resp(args_t *arg, int rsp, size_t len, const void *buf) {
 	}
 #endif
     
+	if (resume_active(&arg->s))
+		return resume_send(&ph, buf, len);
+
     if (srv->send(arg, (char*)&ph, sizeof(ph)) < 0)
 		return -1;
 	
@@ -2020,7 +2025,7 @@ static int send_oob_sexp(int cmd, SEXP exp) {
 		char *sendhead = 0, *sendbuf;
 		rlen_t rs;
 
-		if (!a || a->s == -1) /* if there is no connection, bail out right away */
+		if (!a || (a->s == -1 && !resume_active(&a->s))) /* if there is no connection, bail out right away */
 			return -1;
 
 		/* check buffer size vs REXP size to avoid dangerous overflows
@@ -2098,6 +2103,7 @@ static SEXP Rserve_oobMsg_(SEXP exp, SEXP code, int throw_error) {
 	printf("OOB-msg (%x) - waiting for response packet\n", oob_code);
 #endif
 	
+ wait_for_response:
 	if (a->srv->flags & SRV_QAP_OC) { /* OCAP -- allow nested iteration */
 		while ((n = OCAP_iteration(0, &ph)) == 1) {} /* run OCAP until we get our response or an error */
 		n = (n == 2) ? sizeof(ph) : -1;
@@ -2175,6 +2181,10 @@ static SEXP Rserve_oobMsg_(SEXP exp, SEXP code, int throw_error) {
 				}
 			}
 #endif
+			if (i < plen && resume_active(&a->s) && resume_lost()) {
+				free(orb);
+				goto wait_for_response; /* the client will send it again */
+			}
 			if (i < plen) { /* uh, oh, the stream is corrupted */
 				closesocket(a->s);
 				a->s = -1;
@@ -2183,6 +2193,8 @@ static SEXP Rserve_oobMsg_(SEXP exp, SEXP code, int throw_error) {
 				if (!throw_error) return 0;
 				Rf_error("read error while reading OOB msg respose, aborting connection");
 			}
+			if (resume_active(&a->s))
+				resume_received(ph.cmd);
 			a->msg_id = msg_id; /* restore msg_id */
 			ulog("OOBmsg response received");
 			/* parse the payload - we ony support SEXPs though (and DT_STRING) */
@@ -2219,6 +2231,8 @@ static SEXP Rserve_oobMsg_(SEXP exp, SEXP code, int throw_error) {
 				return res;
 			}
 		}
+		if (resume_active(&a->s))
+			resume_received(ph.cmd);
 		a->msg_id = msg_id; /* restore msg_id */
 	} else {
 		closesocket(a->s);
@@ -3165,7 +3179,11 @@ void Rserve_OCAP_connected(void *thp) {
 #ifdef RSERV_DEBUG
 			printf("stored SEXP; length=%ld (incl. DT_SEXP header)\n",(long) (tail - sendhead));
 #endif
-			sendRespData(args, CMD_OCinit, tail - sendhead, sendhead);
+			/* only for direct connections: TLS and WebSockets have a state */
+			if (srv->send == server_send && !uses_tls && resume_start(&args->s))
+				resume_send_init(sendhead, tail - sendhead);
+			else
+				sendRespData(args, CMD_OCinit, tail - sendhead, sendhead);
 		}
 	}
 
@@ -3173,6 +3191,8 @@ void Rserve_OCAP_connected(void *thp) {
 	args->flags |= F_OUT_BIN;
 
 	while (OCAP_iteration(rt, 0)) {}
+
+	resume_end();
 
 	/* FIXME: for compute_fd should we defer the cleanup to the compute process? */
 	Rserve_cleanup();
@@ -3238,6 +3258,10 @@ ssize_t server_recv(args_t *arg, void *buf, size_t len) {
 }
 
 ssize_t server_send(args_t *arg, const void *buf, size_t len) {
+#ifdef MSG_NOSIGNAL
+	if (resume_forked(&arg->s)) /* the session goes on without the client */
+		return send(arg->s, buf, len, MSG_NOSIGNAL);
+#endif
 	return send(arg->s, buf, len, 0);
 }
 
@@ -3403,7 +3427,7 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 #ifdef RSERV_DEBUG
 	ulog("OCAP: iteration start args=%p, s=%d", args, s);
 #endif
-	while ((s = args->s) != -1) {
+	while ((s = args->s) != -1 || resume_active(&args->s)) {
 		/* we are now always using select() just to make sure we don't get stuck
 		   and can check things like the status of the processes we care about */
 		int which = 0;
@@ -3437,7 +3461,13 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 		timv.tv_sec = 0;
 		timv.tv_usec = 200000;
 		FD_ZERO(&readfds);
-		FD_SET(s, &readfds);
+		if (s != -1)
+			FD_SET(s, &readfds);
+		if (resume_active(&args->s)) {
+			if (s == -1 && resume_expired(0))
+				return 0;
+			max_fs = resume_fdset(&readfds, max_fs);
+		}
 		if (compute_fd != -1) {
 			FD_SET(compute_fd, &readfds);
 			if (compute_fd > max_fs) max_fs = compute_fd;
@@ -3452,7 +3482,9 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 			ulog("NOTE: OCAP iteration, select error %d, aborting", (int) errno);
 			break; /* others are bad, get out */
 		}
-		if (FD_ISSET(s, &readfds)) which = 1;
+		if (rn > 0 && resume_active(&args->s) && resume_poll())
+			continue; /* new connection */
+		if (s != -1 && FD_ISSET(s, &readfds)) which = 1;
 		else if (compute_fd != -1 && FD_ISSET(compute_fd, &readfds)) which = 2;
 		else if (std_fw_fd > 0 && FD_ISSET(std_fw_fd, &readfds)) which = 3;
 		
@@ -3576,6 +3608,8 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 #endif
 			if (rn != sizeof(ph)) {
 				ulog("NOTE: OCAP connection read yields %d (expected %d), aborting", rn, (int) sizeof(rn));
+				if (resume_active(&args->s) && resume_lost())
+					continue;
 				break;
 			}
 		/* NOTE: do not touch ph since we may need to pass it unharmed to oob */
@@ -3675,6 +3709,8 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 					}
 #endif
 					
+					if (i < plen && resume_active(&args->s) && resume_lost())
+						continue;
 					if (i < plen) {
 						ulog("ERROR: incomplete OCAP message - closing connection");
 						sendResp(args, SET_STAT(RESP_ERR, ERR_conn_broken));
@@ -3683,6 +3719,8 @@ int OCAP_iteration(qap_runtime_t *rt, struct phdr *oob_hdr) {
 						return 0;
 					}
 					memset(rt->buf + plen, 0, 8);
+					if (resume_active(&args->s))
+						resume_received(cmd);
 				} else {
 #ifdef RSERV_DEBUG
 					fprintf(stderr,"ERROR: input is larger than input buffer limit\n");
