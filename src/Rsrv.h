@@ -211,7 +211,15 @@ struct phdr {   /* always 16 bytes */
 								  in the first position */
 #define CMD_OCinit  0x434f7352 /* SEXP -- 'RsOC' - command sent from
 								  the server in OC mode with the packet
-								  of initial capabilities. */
+								  of initial capabilities. If the session can
+								  be resumed (oc.resume) this is followed by
+								  string (token), string (address), int and int
+								  (number of messages the server has received
+								  and sent) */
+#define CMD_OCresume     0x00e /* string (token), int (number of messages
+								  received), int (linger) : CMD_OCinit --
+								  only on the address given by CMD_OCinit, see
+								  resume.c */
 
 /* file I/O routines. server may answe */
 #define CMD_openFile     0x010 /* fn : - */

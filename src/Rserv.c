@@ -287,6 +287,7 @@ typedef union { char c[16]; int i[4]; } rsmsg_addr_t;
 #include "http.h"
 #include "tls.h"
 #include "oc.h"
+#include "resume.h"
 
 struct args {
 	server_t *srv; /* server that instantiated this connection */
@@ -1210,6 +1211,8 @@ static int setConfig(const char *c, const char *p) {
 		qap_oc = conf_is_true(p);
 		return 1;
 	}
+	if (!strncmp(c, "oc.resume", 9))
+		return resume_config(c, p);
 	if (!strcmp(c, "console.oob")) {
 		oob_console = conf_is_true(p);
 		return 1;
